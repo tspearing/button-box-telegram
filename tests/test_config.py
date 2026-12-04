@@ -31,6 +31,8 @@ def test_example_config_loads():
     assert config.button.hold_seconds == 0.6
     assert config.button.min_record_seconds == 1.0
     assert config.button.max_record_seconds == 180
+    assert config.recording.trim_end_ms == 300
+    assert config.recording.trim_start_ms == 0
     assert config.telegram.allowed_chat_ids == ()
     assert config.telegram.family_chat_id is None
     assert config.telegram.allowed_sender_ids == ()
@@ -58,6 +60,21 @@ def test_example_config_loads():
     assert config.nfc.i2c_bus == 1
     assert config.nfc.i2c_address == 36
     assert config.nfc.enabled is True
+
+
+def test_recording_trim_defaults_when_the_section_is_omitted(tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_text("[button]\nhold_seconds = 0.6\n", encoding="utf-8")
+    config = load_config(path)
+    assert config.recording.trim_end_ms == 300
+    assert config.recording.trim_start_ms == 0
+
+
+def test_recording_trim_rejects_a_negative_cut(tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_text("[recording]\ntrim_end_ms = -1\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="trim_end_ms"):
+        load_config(path)
 
 
 def test_existing_max_record_seconds_is_kept(tmp_path):

@@ -303,6 +303,7 @@ def test_release_drops_the_recording_lamp_immediately(tmp_path):
     # Long enough to keep the note, not long enough to hit the cap.
     stopped = coord.release(3)
     assert EffectKind.STOP_RECORD in _kinds(stopped)
+    assert next(effect for effect in stopped if effect.kind is EffectKind.STOP_RECORD).capped is False
     assert stopped[-1].lamp == LAMP_ELSEWHERE
     assert coord.lamp_mode() == LAMP_ELSEWHERE
     assert not coord.mic_open
@@ -328,6 +329,7 @@ def test_cap_drops_the_recording_lamp_while_the_button_is_held(tmp_path):
     _open_mic(coord)
     capped = coord.tick(6)  # record started at t=1, cap is 5s in this test
     assert EffectKind.STOP_RECORD in _kinds(capped)
+    assert next(effect for effect in capped if effect.kind is EffectKind.STOP_RECORD).capped is True
     assert capped[-1].lamp == LAMP_WAITING
     assert coord.lamp_mode() == LAMP_WAITING
     assert not coord.mic_open

@@ -1,0 +1,156 @@
+"""The button click is cut from the samples before Opus encoding."""
+
+import asyncio
+import shutil
+import struct
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from messagebox.audio import MIN_KEEP_MS, trim_pcm, trim_sample_span
+from messagebox.button_machine import ButtonMachine
+from messagebox.cards import build_directory
+from messagebox.config import AppConfig, PathsConfig, RecordingConfig
+from messagebox.coordinator import Coordinator
+from messagebox.queue_store import DiskQueue, Inbox
+from messagebox.runtime import Runtime
+from messagebox.sounds import SoundBank
+
+RATE = 48000
+CHAT = -1000000000001
+
+
+def _pcm(frames: int, value: int) -> bytes:
+    return struct.pack("<" + "h" * frames, *([value] * frames))
+
+
+def test_end_trim_drops_the_tail_and_keeps_the_start():
+    frames = RATE  # one second
+    tail = int(RATE * 0.3)
+    data = _pcm(frames - tail, 100) + _pcm(tail, 1000)
+    kept = trim_pcm(data, sample_rate=RATE, channels=1, trim_start_ms=0, trim_end_ms=300)
+    samples = struct.unpack("<" + "h" * (len(kept) // 2), kept)
+    assert samples[0] == 100
+    assert 1000 not in samples
+    assert len(samples) == frames - tail
+
+
+def test_start_trim_drops_the_head():
+    frames = RATE
+    head = int(RATE * 0.2)
+    data = _pcm(head, 1000) + _pcm(frames - head, 100)
+    kept = trim_pcm(data, sample_rate=RATE, channels=1, trim_start_ms=200, trim_end_ms=0)
+    samples = struct.unpack("<" + "h" * (len(kept) // 2), kept)
+    assert 1000 not in samples
+    assert samples[0] == 100
+    assert len(samples) == frames - head
+
+
+def test_a_cut_that_would_empty_the_take_is_clamped():
+    short = int(RATE * 0.2)  # 200 ms, less than a 300 ms cut
+    data = _pcm(short, 50)
+    kept = trim_pcm(data, sample_rate=RATE, channels=1, trim_start_ms=0, trim_end_ms=300)
+    assert len(kept) == int(RATE * MIN_KEEP_MS / 1000) * 2
+    tiny = _pcm(int(RATE * 0.05), 7)  # shorter than the floor
+    assert trim_pcm(tiny, sample_rate=RATE, channels=1, trim_start_ms=100, trim_end_ms=300) == tiny
+    assert trim_pcm(b"", sample_rate=RATE, channels=1, trim_start_ms=0, trim_end_ms=300) == b""
+    start, end = trim_sample_span(0, RATE, 0, 300)
+    assert (start, end) == (0, 0)
+    start, end = trim_sample_span(RATE, RATE, 0, 300)
+    assert end > start
+    assert end - start == RATE - int(RATE * 0.3)
+
+
+def test_a_release_trims_the_end_and_the_cap_does_not(tmp_path):
+    seen: list[dict] = []
+
+    class _Audio:
+        captured_seconds = 1.7
+
+        async def stop_recording(self, proc, output, **kwargs) -> bool:
+            seen.append(kwargs)
+            ogg = Path(output).with_suffix(".ogg")
+            ogg.write_bytes(b"OggS" + b"x" * 600)
+            return True
+
+    runtime = Runtime(
+        AppConfig(
+            paths=PathsConfig(data_dir=tmp_path),
+            recording=RecordingConfig(trim_end_ms=300, trim_start_ms=40),
+        )
+    )
+    runtime.audio = _Audio()
+    runtime._sounds = SoundBank(tmp_path / "sounds")
+    runtime._sounds.ensure()
+    runtime._outbox = DiskQueue(tmp_path / "outbox")
+    runtime._directory = build_directory(CHAT, (), 120)
+    runtime._coord = Coordinator(
+        ButtonMachine(),
+        Inbox(tmp_path / "inbox"),
+        focused_chat=lambda: CHAT,
+    )
+
+    def arm(name: str) -> None:
+        runtime._capturing = True
+        runtime._capture_proc = object()
+        runtime._capture_path = tmp_path / name
+        runtime._capture_path.write_bytes(b"pcm")
+
+    arm("release.pcm")
+    asyncio.run(runtime.finish_capture(True, 2.0, False))
+    arm("capped.pcm")
+    asyncio.run(runtime.finish_capture(True, 180.0, True))
+
+    assert seen[0]["encode"] is True
+    assert seen[0]["trim_start_ms"] == 40
+    assert seen[0]["trim_end_ms"] == 300
+    assert seen[1]["trim_end_ms"] == 0
+    assert seen[1]["trim_start_ms"] == 40
+    assert len(runtime._outbox) == 2
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg is not installed")
+def test_trimmed_pcm_encodes_shorter_than_the_capture(tmp_path):
+    frames = RATE
+    pcm = tmp_path / "take.pcm"
+    pcm.write_bytes(_pcm(frames, 1000))
+    kept = trim_pcm(pcm.read_bytes(), sample_rate=RATE, channels=1, trim_start_ms=0, trim_end_ms=300)
+    trimmed = tmp_path / "kept.pcm"
+    trimmed.write_bytes(kept)
+    ogg = tmp_path / "note.ogg"
+    command = [
+        "ffmpeg",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-nostdin",
+        "-y",
+        "-f",
+        "s16le",
+        "-ar",
+        "48000",
+        "-ac",
+        "1",
+        "-i",
+        str(trimmed),
+        "-c:a",
+        "libopus",
+        "-b:a",
+        "32k",
+        "-f",
+        "ogg",
+        str(ogg),
+    ]
+    completed = subprocess.run(command, check=False, capture_output=True, timeout=20)
+    assert completed.returncode == 0, completed.stderr
+    decoded = tmp_path / "back.pcm"
+    back = subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", str(ogg), "-f", "s16le", "-ac", "1", "-ar", "48000", str(decoded)],
+        check=False,
+        capture_output=True,
+        timeout=20,
+    )
+    assert back.returncode == 0, back.stderr
+    seconds = decoded.stat().st_size / 2 / RATE
+    assert 0.6 < seconds < 0.85

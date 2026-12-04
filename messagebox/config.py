@@ -129,6 +129,19 @@ class AnnounceConfig:
 
 
 @dataclass(frozen=True)
+class RecordingConfig:
+    """How much of a take to drop before it is encoded.
+
+    The microphone is still open when the button comes up, so the release
+    click is the last part of the file. The press is before the microphone
+    opens, so the start is usually left alone.
+    """
+
+    trim_end_ms: int = 300
+    trim_start_ms: int = 0
+
+
+@dataclass(frozen=True)
 class PlaybackConfig:
     """Double-tap rewind while a note is playing. Missing keys use these defaults."""
 
@@ -155,6 +168,7 @@ class AppConfig:
     nfc: NfcConfig = field(default_factory=NfcConfig)
     announce: AnnounceConfig = field(default_factory=AnnounceConfig)
     playback: PlaybackConfig = field(default_factory=PlaybackConfig)
+    recording: RecordingConfig = field(default_factory=RecordingConfig)
     senders: dict[int, str] = field(default_factory=dict)
     cards: tuple[CardConfig, ...] = ()
     dev_keys: DevConfig = field(default_factory=DevConfig)
@@ -358,6 +372,7 @@ def _from_tables(data: dict, *, dev_mode: bool) -> AppConfig:
     dev_keys = data.get("dev") or {}
     announce = data.get("announce") or {}
     playback = data.get("playback") or {}
+    recording = data.get("recording") or {}
     logging_table = data.get("logging") or {}
     raw_cards = data.get("cards") or []
     raw_senders = data.get("senders") or {}
@@ -436,6 +451,10 @@ def _from_tables(data: dict, *, dev_mode: bool) -> AppConfig:
             rewind_seconds=float(playback.get("rewind_seconds", 10)),
             double_tap_window_ms=int(playback.get("double_tap_window_ms", 375)),
         ),
+        recording=RecordingConfig(
+            trim_end_ms=int(recording.get("trim_end_ms", 300)),
+            trim_start_ms=int(recording.get("trim_start_ms", 0)),
+        ),
         senders=_senders(raw_senders),
         cards=_cards(raw_cards, allowed),
         dev_keys=DevConfig(
@@ -487,6 +506,12 @@ def _validate(config: AppConfig) -> None:
         raise ValueError("announce.engine must be 'piper' or 'espeak'")
     if not 0 < config.announce.piper_length_scale <= 3:
         raise ValueError("announce.piper_length_scale must be greater than 0 and at most 3")
+    for label, ms in (
+        ("trim_end_ms", config.recording.trim_end_ms),
+        ("trim_start_ms", config.recording.trim_start_ms),
+    ):
+        if not 0 <= ms <= 2000:
+            raise ValueError(f"recording.{label} must be from 0 to 2000")
     if any(chat_id == 0 for chat_id in config.telegram.allowed_chat_ids):
         raise ValueError("allowed_chat_ids cannot contain 0")
     if any(sender_id <= 0 for sender_id in config.telegram.allowed_sender_ids):

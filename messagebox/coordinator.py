@@ -49,6 +49,9 @@ class Effect:
     lamp: str | None = None
     recorded_for: float = 0.0
     replay: bool = False
+    # True when the time limit stopped the take. The button is still down,
+    # so there is no release click to cut off.
+    capped: bool = False
 
 
 class _Playable(Protocol):
@@ -202,7 +205,7 @@ class Coordinator:
             # lamp ends in this same step, not when they eventually let go.
             self.recording = True
             self._release_mic()
-            return [Effect(EffectKind.STOP_RECORD, recorded_for=action.recorded_for)]
+            return [Effect(EffectKind.STOP_RECORD, recorded_for=action.recorded_for, capped=True)]
         if action.kind is ActionKind.HOLD_CLEARED:
             self.recording = False
             self._release_mic()

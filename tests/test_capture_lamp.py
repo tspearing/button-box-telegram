@@ -28,7 +28,7 @@ class _Audio:
             raise self.start_error
         return _Proc(None)
 
-    async def stop_recording(self, proc, output) -> bool:
+    async def stop_recording(self, proc, output, **_kwargs) -> bool:
         if self.stop_error is not None:
             raise self.stop_error
         return False
