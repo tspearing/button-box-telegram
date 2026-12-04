@@ -23,6 +23,8 @@ debounce_seconds = 0.03
 # The microphone is still open as the button comes up, so the release click
 # is the last part of the take. This many milliseconds are dropped before
 # the note is encoded. 0 keeps the whole ending.
+# The capture is a WAV, so the encoder uses the microphone's real rate,
+# channel count, and sample width. It does not assume 16-bit mono.
 trim_end_ms = 300
 # The microphone opens after the press, so the start is usually clean.
 trim_start_ms = 0
