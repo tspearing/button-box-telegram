@@ -560,7 +560,7 @@ class Runtime:
                 # The lamp stays on its previous pattern through the beep.
                 # It goes steady only after the microphone is actually open.
                 await self.audio.play_and_wait(self._sounds.path("start"))
-                path = self.config.paths.data_dir / "tmp" / "live.pcm"
+                path = self.config.paths.data_dir / "tmp" / "live.wav"
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.unlink(missing_ok=True)
                 try:

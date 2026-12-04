@@ -65,13 +65,18 @@ def record_command(
     return command
 
 
-def capture_pcm_command(
+def capture_wav_command(
     *,
     source_args: list[str],
     output: Path,
     max_seconds: float,
 ) -> list[str]:
-    """Raw samples. The release click is cut from these before Opus encoding."""
+    """WAV, not raw PCM. The header is the rate, channel count, and sample width.
+
+    A headerless file has to be described again at encode time. Guessing
+    those numbers from the config stretches the note when the microphone
+    delivered something else.
+    """
     return [
         "ffmpeg",
         "-hide_banner",
@@ -83,7 +88,7 @@ def capture_pcm_command(
         "-t",
         f"{max_seconds:.3f}",
         "-f",
-        "s16le",
+        "wav",
         str(output),
     ]
 
@@ -120,11 +125,17 @@ def trim_pcm(
     channels: int,
     trim_start_ms: int,
     trim_end_ms: int,
+    sample_width: int = 2,
 ) -> bytes:
-    """Drop leading and trailing frames from 16-bit little-endian PCM."""
-    if channels < 1:
+    """Drop leading and trailing frames from interleaved PCM.
+
+    ``sample_width`` is bytes per sample (2 for s16, 4 for s32). A frame is
+    ``sample_width * channels`` bytes. Assuming 16-bit mono here is what
+    stretched notes from a stereo or 32-bit microphone.
+    """
+    if channels < 1 or sample_width < 1:
         return b""
-    width = 2 * channels
+    width = sample_width * channels
     usable = len(data) - (len(data) % width)
     frames = usable // width
     start, end = trim_sample_span(frames, sample_rate, trim_start_ms, trim_end_ms)
@@ -133,8 +144,55 @@ def trim_pcm(
     return data[start * width : end * width]
 
 
+def trim_wav(source: Path, dest: Path, trim_start_ms: int, trim_end_ms: int) -> float | None:
+    """Copy ``source`` to ``dest`` with the click removed.
+
+    Rate, channels, and sample width come from the WAV header, not from the
+    config. None means the file is not a PCM WAV we can edit.
+    """
+    import wave
+
+    try:
+        with wave.open(str(source), "rb") as handle:
+            channels = handle.getnchannels()
+            rate = handle.getframerate()
+            width = handle.getsampwidth()
+            frames = handle.getnframes()
+            if channels < 1 or rate <= 0 or width < 1 or frames < 0:
+                return None
+            start, end = trim_sample_span(frames, rate, trim_start_ms, trim_end_ms)
+            if end < start:
+                return None
+            handle.setpos(start)
+            payload = handle.readframes(end - start)
+    except (wave.Error, EOFError, OSError):
+        return None
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(dest), "wb") as handle:
+        handle.setnchannels(channels)
+        handle.setsampwidth(width)
+        handle.setframerate(rate)
+        handle.writeframes(payload)
+    return (end - start) / rate
+
+
 def alsa_record_source(device: str, *, rate: int, channels: int) -> list[str]:
-    return ["-f", "alsa", "-ac", str(channels), "-ar", str(rate), "-i", device]
+    """Open the mic with the ALSA device's own options.
+
+    ``-ac`` and ``-ar`` are generic ffmpeg options. This demuxer does not
+    use them. Its defaults are 48000 Hz and 2 channels, so a USB microphone
+    is recorded as stereo unless ``-channels`` and ``-sample_rate`` are set.
+    """
+    return [
+        "-f",
+        "alsa",
+        "-channels",
+        str(channels),
+        "-sample_rate",
+        str(rate),
+        "-i",
+        device,
+    ]
 
 
 def lead_in_amplitude(level_db: float) -> float:
@@ -316,7 +374,7 @@ class AudioEngine:
         return "\n".join(lines)
 
     def record_cmd(self, output: Path, *, max_seconds: float) -> list[str]:
-        return capture_pcm_command(
+        return capture_wav_command(
             source_args=alsa_record_source(
                 self.resolve_mic(),
                 rate=self.config.sample_rate,
@@ -326,18 +384,10 @@ class AudioEngine:
             max_seconds=max_seconds,
         )
 
-    def encode_cmd(self, pcm: Path, ogg: Path) -> list[str]:
+    def encode_cmd(self, wav: Path, ogg: Path) -> list[str]:
+        # No -ar, -ac, or raw sample format. ffmpeg reads those from the WAV.
         return record_command(
-            source_args=[
-                "-f",
-                "s16le",
-                "-ar",
-                str(self.config.sample_rate),
-                "-ac",
-                str(self.config.channels),
-                "-i",
-                str(pcm),
-            ],
+            source_args=["-i", str(wav)],
             output=ogg,
             bitrate=self.config.opus_bitrate,
             max_seconds=None,
@@ -376,7 +426,7 @@ class AudioEngine:
     ) -> bool:
         """Stop ffmpeg, drop the click, and encode Opus when ``encode`` is set.
 
-        ``output`` is the raw capture. The note is written beside it as
+        ``output`` is the WAV capture. The note is written beside it as
         ``.ogg``. A discard stops the microphone and does not encode.
         """
         self.captured_seconds = None
@@ -393,23 +443,17 @@ class AudioEngine:
             return False
         if not encode:
             return True
-        raw = output.read_bytes() if output.is_file() else b""
-        kept = trim_pcm(
-            raw,
-            sample_rate=self.config.sample_rate,
-            channels=self.config.channels,
-            trim_start_ms=trim_start_ms,
-            trim_end_ms=trim_end_ms,
-        )
-        width = 2 * max(1, self.config.channels)
-        frames = len(kept) // width
-        if frames <= 0 or self.config.sample_rate <= 0:
+        if not output.is_file() or output.stat().st_size < 44:
             log.error("recording produced no audio (ffmpeg %s)", proc.returncode)
             return False
-        self.captured_seconds = frames / self.config.sample_rate
-        trimmed = output.with_name(output.stem + ".trimmed.pcm")
+        trimmed = output.with_name(output.stem + ".trimmed.wav")
+        kept = trim_wav(output, trimmed, trim_start_ms, trim_end_ms)
+        if kept is None or kept <= 0 or not trimmed.is_file():
+            log.error("could not read the captured wav")
+            trimmed.unlink(missing_ok=True)
+            return False
+        self.captured_seconds = kept
         ogg = output.with_suffix(".ogg")
-        trimmed.write_bytes(kept)
         try:
             command = self.encode_cmd(trimmed, ogg)
             encoder = await asyncio.create_subprocess_exec(

@@ -4,11 +4,19 @@ import asyncio
 import shutil
 import struct
 import subprocess
+import wave
 from pathlib import Path
 
 import pytest
 
-from messagebox.audio import MIN_KEEP_MS, trim_pcm, trim_sample_span
+from messagebox.audio import (
+    MIN_KEEP_MS,
+    alsa_record_source,
+    record_command,
+    trim_pcm,
+    trim_sample_span,
+    trim_wav,
+)
 from messagebox.button_machine import ButtonMachine
 from messagebox.cards import build_directory
 from messagebox.config import AppConfig, PathsConfig, RecordingConfig
@@ -110,47 +118,105 @@ def test_a_release_trims_the_end_and_the_cap_does_not(tmp_path):
     assert len(runtime._outbox) == 2
 
 
-@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg is not installed")
-def test_trimmed_pcm_encodes_shorter_than_the_capture(tmp_path):
-    frames = RATE
-    pcm = tmp_path / "take.pcm"
-    pcm.write_bytes(_pcm(frames, 1000))
-    kept = trim_pcm(pcm.read_bytes(), sample_rate=RATE, channels=1, trim_start_ms=0, trim_end_ms=300)
-    trimmed = tmp_path / "kept.pcm"
-    trimmed.write_bytes(kept)
-    ogg = tmp_path / "note.ogg"
-    command = [
-        "ffmpeg",
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-nostdin",
-        "-y",
-        "-f",
-        "s16le",
-        "-ar",
-        "48000",
-        "-ac",
-        "1",
-        "-i",
-        str(trimmed),
-        "-c:a",
-        "libopus",
-        "-b:a",
-        "32k",
-        "-f",
-        "ogg",
-        str(ogg),
-    ]
-    completed = subprocess.run(command, check=False, capture_output=True, timeout=20)
-    assert completed.returncode == 0, completed.stderr
-    decoded = tmp_path / "back.pcm"
-    back = subprocess.run(
-        ["ffmpeg", "-v", "error", "-i", str(ogg), "-f", "s16le", "-ac", "1", "-ar", "48000", str(decoded)],
+def _write_wav(path: Path, rate: int, channels: int, width: int, seconds: float) -> None:
+    frames = int(rate * seconds)
+    if width == 2:
+        sample = struct.pack("<h", 1000)
+    elif width == 4:
+        sample = struct.pack("<i", 1000)
+    else:
+        raise AssertionError(width)
+    frame = sample * channels
+    with wave.open(str(path), "wb") as handle:
+        handle.setnchannels(channels)
+        handle.setsampwidth(width)
+        handle.setframerate(rate)
+        handle.writeframes(frame * frames)
+
+
+def test_trim_uses_the_wav_header_not_a_mono_16bit_guess(tmp_path):
+    source = tmp_path / "stereo.wav"
+    _write_wav(source, 48000, 2, 2, 1.0)
+    dest = tmp_path / "trimmed.wav"
+    kept = trim_wav(source, dest, 0, 300)
+    assert kept == pytest.approx(0.7, abs=0.001)
+    with wave.open(str(dest), "rb") as handle:
+        assert handle.getnchannels() == 2
+        assert handle.getsampwidth() == 2
+        assert handle.getframerate() == 48000
+        # Stereo s16 is 4 bytes per frame. A mono guess would cut twice as much.
+        assert handle.getnframes() == 48000 - int(round(48000 * 0.3))
+    wide = tmp_path / "wide.wav"
+    _write_wav(wide, 48000, 2, 4, 1.0)
+    wide_out = tmp_path / "wide-trimmed.wav"
+    assert trim_wav(wide, wide_out, 0, 0) == pytest.approx(1.0, abs=0.001)
+    with wave.open(str(wide_out), "rb") as handle:
+        assert handle.getsampwidth() == 4
+        assert handle.getnchannels() == 2
+        assert handle.getnframes() == 48000
+
+
+def test_alsa_capture_sets_device_channels_and_writes_wav():
+    command = alsa_record_source("plughw:1,0", rate=48000, channels=1)
+    assert command[command.index("-channels") + 1] == "1"
+    assert command[command.index("-sample_rate") + 1] == "48000"
+    assert "-ac" not in command
+    assert "-ar" not in command
+    encoded = record_command(
+        source_args=["-i", "take.wav"],
+        output=Path("note.ogg"),
+        bitrate="32k",
+        max_seconds=None,
+    )
+    assert "s16le" not in encoded
+    assert "-ac" not in encoded
+    assert "-ar" not in encoded
+
+
+def _ogg_seconds(path: Path) -> float:
+    probe = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=nw=1:nk=1",
+            str(path),
+        ],
         check=False,
         capture_output=True,
+        text=True,
         timeout=20,
     )
-    assert back.returncode == 0, back.stderr
-    seconds = decoded.stat().st_size / 2 / RATE
-    assert 0.6 < seconds < 0.85
+    assert probe.returncode == 0, probe.stderr
+    return float(probe.stdout.strip())
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None, reason="ffmpeg is not installed")
+def test_encoded_duration_matches_the_captured_wav(tmp_path):
+    # Formats a USB microphone actually opens. Reading any of these as
+    # 48 kHz 16-bit mono makes the note much longer and lower.
+    formats = (
+        (48000, 2, 2),
+        (44100, 1, 2),
+        (16000, 1, 2),
+        (48000, 2, 4),
+    )
+    for rate, channels, width in formats:
+        wav = tmp_path / f"{rate}-{channels}-{width}.wav"
+        _write_wav(wav, rate, channels, width, 1.0)
+        trimmed = tmp_path / f"{rate}-{channels}-{width}-kept.wav"
+        kept = trim_wav(wav, trimmed, 0, 300)
+        assert kept == pytest.approx(0.7, abs=0.002)
+        ogg = trimmed.with_suffix(".ogg")
+        command = record_command(
+            source_args=["-i", str(trimmed)],
+            output=ogg,
+            bitrate="32k",
+            max_seconds=None,
+        )
+        completed = subprocess.run(command, check=False, capture_output=True, timeout=20)
+        assert completed.returncode == 0, completed.stderr
+        assert _ogg_seconds(ogg) == pytest.approx(0.7, abs=0.08)
