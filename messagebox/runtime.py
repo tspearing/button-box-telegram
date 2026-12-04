@@ -608,6 +608,7 @@ class Runtime:
                             trim_start_ms=trim_start,
                             trim_end_ms=trim_end,
                             encode=send,
+                            drop_stop_tail=not capped,
                         )
                 except Exception:
                     log.exception("could not stop the microphone")
