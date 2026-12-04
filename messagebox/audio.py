@@ -11,6 +11,7 @@ import asyncio
 import logging
 import shutil
 import signal
+import time
 from pathlib import Path
 
 from messagebox.alsa import (
@@ -27,6 +28,11 @@ log = logging.getLogger("messagebox.audio")
 # A trim must leave at least this much audio when the take is that long.
 # A shorter take is kept whole, so the cut cannot make an empty file.
 MIN_KEEP_MS = 100
+# ffmpeg's ALSA capture asks for the biggest buffer the device allows, up to
+# 131072 frames. At 48 kHz that is several seconds, and the read in progress
+# is still written after we interrupt it. Cap how much of that tail we treat
+# as "after the button", so a bad header cannot erase the note.
+MAX_STOP_TAIL_MS = 8000
 
 
 def record_command(
@@ -144,6 +150,50 @@ def trim_pcm(
     return data[start * width : end * width]
 
 
+def release_end_trim_ms(
+    *,
+    wav_seconds: float,
+    wall_seconds: float,
+    trim_end_ms: int,
+) -> int:
+    """How much to drop from the end of a button release.
+
+    ``trim_end_ms`` covers the click, which is just before we ask ffmpeg to
+    stop. Anything in the file after that request is the capture buffer
+    finishing its current read, and it is removed as well. A negative
+    difference (the file is shorter than the wall clock) adds nothing.
+    """
+    overrun_ms = int(round(max(0.0, float(wav_seconds) - float(wall_seconds)) * 1000.0))
+    overrun_ms = min(overrun_ms, MAX_STOP_TAIL_MS)
+    return max(0, int(trim_end_ms)) + overrun_ms
+
+
+def wav_pcm(path: Path) -> tuple[int, int, int, bytes] | None:
+    """Channels, rate, sample width, and the frames actually in the file.
+
+    The frame count is the bytes on disk, not a longer size written in the
+    header. A header padded out to ffmpeg's ``-t`` limit must not hide the
+    real ending.
+    """
+    import wave
+
+    try:
+        with wave.open(str(path), "rb") as handle:
+            channels = handle.getnchannels()
+            rate = handle.getframerate()
+            width = handle.getsampwidth()
+            if channels < 1 or rate <= 0 or width < 1:
+                return None
+            payload = handle.readframes(handle.getnframes())
+    except (wave.Error, EOFError, OSError):
+        return None
+    frame = width * channels
+    frames = len(payload) // frame
+    if frames <= 0:
+        return None
+    return channels, rate, width, payload[: frames * frame]
+
+
 def trim_wav(source: Path, dest: Path, trim_start_ms: int, trim_end_ms: int) -> float | None:
     """Copy ``source`` to ``dest`` with the click removed.
 
@@ -152,27 +202,22 @@ def trim_wav(source: Path, dest: Path, trim_start_ms: int, trim_end_ms: int) -> 
     """
     import wave
 
-    try:
-        with wave.open(str(source), "rb") as handle:
-            channels = handle.getnchannels()
-            rate = handle.getframerate()
-            width = handle.getsampwidth()
-            frames = handle.getnframes()
-            if channels < 1 or rate <= 0 or width < 1 or frames < 0:
-                return None
-            start, end = trim_sample_span(frames, rate, trim_start_ms, trim_end_ms)
-            if end < start:
-                return None
-            handle.setpos(start)
-            payload = handle.readframes(end - start)
-    except (wave.Error, EOFError, OSError):
+    parsed = wav_pcm(source)
+    if parsed is None:
         return None
+    channels, rate, width, payload = parsed
+    frame = width * channels
+    frames = len(payload) // frame
+    start, end = trim_sample_span(frames, rate, trim_start_ms, trim_end_ms)
+    if end <= start:
+        return None
+    kept = payload[start * frame : end * frame]
     dest.parent.mkdir(parents=True, exist_ok=True)
     with wave.open(str(dest), "wb") as handle:
         handle.setnchannels(channels)
         handle.setsampwidth(width)
         handle.setframerate(rate)
-        handle.writeframes(payload)
+        handle.writeframes(kept)
     return (end - start) / rate
 
 
@@ -303,6 +348,9 @@ class AudioEngine:
         self._playback_lister = playback_lister or _aplay_list
         # Seconds of audio kept after the click trim. None until a take is encoded.
         self.captured_seconds: float | None = None
+        # Wall clock when the capture process was started. Used to tell a
+        # buffer flushed after the button from the note itself.
+        self.capture_started: float | None = None
 
     def resolve_mic(self) -> str:
         if self.config.mic_device and self.config.mic_device != "auto":
@@ -406,6 +454,7 @@ class AudioEngine:
     async def start_recording(self, output: Path, *, max_seconds: float) -> asyncio.subprocess.Process:
         output.parent.mkdir(parents=True, exist_ok=True)
         command = self.record_cmd(output, max_seconds=max_seconds)
+        self.capture_started = time.monotonic()
         log.info("recording to %s", output.name)
         # stderr is discarded on purpose. A full pipe would stall ffmpeg,
         # and -loglevel error is enough: the caller checks the file size.
@@ -423,6 +472,7 @@ class AudioEngine:
         trim_start_ms: int = 0,
         trim_end_ms: int = 0,
         encode: bool = True,
+        drop_stop_tail: bool = True,
     ) -> bool:
         """Stop ffmpeg, drop the click, and encode Opus when ``encode`` is set.
 
@@ -430,6 +480,9 @@ class AudioEngine:
         ``.ogg``. A discard stops the microphone and does not encode.
         """
         self.captured_seconds = None
+        # Mark the stop before the signal. Audio written after this is the
+        # capture buffer draining, not more of the note.
+        stopped_at = time.monotonic()
         if proc.returncode is None:
             proc.send_signal(signal.SIGINT)
             try:
@@ -447,7 +500,19 @@ class AudioEngine:
             log.error("recording produced no audio (ffmpeg %s)", proc.returncode)
             return False
         trimmed = output.with_name(output.stem + ".trimmed.wav")
-        kept = trim_wav(output, trimmed, trim_start_ms, trim_end_ms)
+        end_ms = trim_end_ms
+        if drop_stop_tail and self.capture_started is not None:
+            parsed = wav_pcm(output)
+            if parsed is not None:
+                _channels, rate, width, payload = parsed
+                wav_seconds = (len(payload) // (width * _channels)) / rate
+                wall_seconds = max(0.0, stopped_at - self.capture_started)
+                end_ms = release_end_trim_ms(
+                    wav_seconds=wav_seconds,
+                    wall_seconds=wall_seconds,
+                    trim_end_ms=trim_end_ms,
+                )
+        kept = trim_wav(output, trimmed, trim_start_ms, end_ms)
         if kept is None or kept <= 0 or not trimmed.is_file():
             log.error("could not read the captured wav")
             trimmed.unlink(missing_ok=True)
