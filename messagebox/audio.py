@@ -24,13 +24,54 @@ from messagebox.config import AudioConfig
 log = logging.getLogger("messagebox.audio")
 
 
+# A trim must leave at least this much audio when the take is that long.
+# A shorter take is kept whole, so the cut cannot make an empty file.
+MIN_KEEP_MS = 100
+
+
 def record_command(
     *,
     source_args: list[str],
     output: Path,
     bitrate: str,
+    max_seconds: float | None,
+) -> list[str]:
+    command = [
+        "ffmpeg",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-nostdin",
+        "-y",
+        *source_args,
+    ]
+    if max_seconds is not None:
+        command.extend(["-t", f"{max_seconds:.3f}"])
+    command.extend(
+        [
+            "-c:a",
+            "libopus",
+            "-b:a",
+            bitrate,
+            "-vbr",
+            "on",
+            "-application",
+            "voip",
+            "-f",
+            "ogg",
+            str(output),
+        ]
+    )
+    return command
+
+
+def capture_pcm_command(
+    *,
+    source_args: list[str],
+    output: Path,
     max_seconds: float,
 ) -> list[str]:
+    """Raw samples. The release click is cut from these before Opus encoding."""
     return [
         "ffmpeg",
         "-hide_banner",
@@ -41,18 +82,55 @@ def record_command(
         *source_args,
         "-t",
         f"{max_seconds:.3f}",
-        "-c:a",
-        "libopus",
-        "-b:a",
-        bitrate,
-        "-vbr",
-        "on",
-        "-application",
-        "voip",
         "-f",
-        "ogg",
+        "s16le",
         str(output),
     ]
+
+
+def trim_sample_span(
+    total_frames: int,
+    sample_rate: int,
+    trim_start_ms: int,
+    trim_end_ms: int,
+) -> tuple[int, int]:
+    """Frame range ``[start, end)`` to keep.
+
+    Cuts are clamped so a take that is at least ``MIN_KEEP_MS`` long still
+    has that much left. A shorter take is not cut at all. The result is
+    never empty when ``total_frames`` is positive, and never negative.
+    """
+    if total_frames <= 0 or sample_rate <= 0:
+        return 0, max(0, total_frames)
+    start_cut = max(0, int(round(sample_rate * max(0, trim_start_ms) / 1000)))
+    end_cut = max(0, int(round(sample_rate * max(0, trim_end_ms) / 1000)))
+    floor = min(total_frames, max(1, int(round(sample_rate * MIN_KEEP_MS / 1000))))
+    if total_frames <= floor:
+        return 0, total_frames
+    max_cut = total_frames - floor
+    start_cut = min(start_cut, max_cut)
+    end_cut = min(end_cut, max_cut - start_cut)
+    return start_cut, total_frames - end_cut
+
+
+def trim_pcm(
+    data: bytes,
+    *,
+    sample_rate: int,
+    channels: int,
+    trim_start_ms: int,
+    trim_end_ms: int,
+) -> bytes:
+    """Drop leading and trailing frames from 16-bit little-endian PCM."""
+    if channels < 1:
+        return b""
+    width = 2 * channels
+    usable = len(data) - (len(data) % width)
+    frames = usable // width
+    start, end = trim_sample_span(frames, sample_rate, trim_start_ms, trim_end_ms)
+    if end < start:
+        return b""
+    return data[start * width : end * width]
 
 
 def alsa_record_source(device: str, *, rate: int, channels: int) -> list[str]:
@@ -165,6 +243,8 @@ class AudioEngine:
         self.config = config
         self._capture_lister = capture_lister or _arecord_list
         self._playback_lister = playback_lister or _aplay_list
+        # Seconds of audio kept after the click trim. None until a take is encoded.
+        self.captured_seconds: float | None = None
 
     def resolve_mic(self) -> str:
         if self.config.mic_device and self.config.mic_device != "auto":
@@ -236,15 +316,31 @@ class AudioEngine:
         return "\n".join(lines)
 
     def record_cmd(self, output: Path, *, max_seconds: float) -> list[str]:
-        return record_command(
+        return capture_pcm_command(
             source_args=alsa_record_source(
                 self.resolve_mic(),
                 rate=self.config.sample_rate,
                 channels=self.config.channels,
             ),
             output=output,
-            bitrate=self.config.opus_bitrate,
             max_seconds=max_seconds,
+        )
+
+    def encode_cmd(self, pcm: Path, ogg: Path) -> list[str]:
+        return record_command(
+            source_args=[
+                "-f",
+                "s16le",
+                "-ar",
+                str(self.config.sample_rate),
+                "-ac",
+                str(self.config.channels),
+                "-i",
+                str(pcm),
+            ],
+            output=ogg,
+            bitrate=self.config.opus_bitrate,
+            max_seconds=None,
         )
 
     def play_cmd(self, path: Path, *, start_seconds: float = 0.0) -> list[str]:
@@ -269,8 +365,21 @@ class AudioEngine:
             stderr=asyncio.subprocess.DEVNULL,
         )
 
-    async def stop_recording(self, proc: asyncio.subprocess.Process, output: Path) -> bool:
-        """Stop ffmpeg and report whether ``output`` looks like a real note."""
+    async def stop_recording(
+        self,
+        proc: asyncio.subprocess.Process,
+        output: Path,
+        *,
+        trim_start_ms: int = 0,
+        trim_end_ms: int = 0,
+        encode: bool = True,
+    ) -> bool:
+        """Stop ffmpeg, drop the click, and encode Opus when ``encode`` is set.
+
+        ``output`` is the raw capture. The note is written beside it as
+        ``.ogg``. A discard stops the microphone and does not encode.
+        """
+        self.captured_seconds = None
         if proc.returncode is None:
             proc.send_signal(signal.SIGINT)
             try:
@@ -278,13 +387,43 @@ class AudioEngine:
             except TimeoutError:
                 proc.kill()
                 await proc.wait()
-        size = output.stat().st_size if output.is_file() else 0
         # SIGINT exits 255, or a negative signal number. A finished -t limit exits 0.
-        if size < 500:
-            log.error("recording produced %s bytes (ffmpeg %s)", size, proc.returncode)
-            return False
         if proc.returncode not in (0, 255) and not (proc.returncode is not None and proc.returncode < 0):
             log.error("ffmpeg exited %s", proc.returncode)
+            return False
+        if not encode:
+            return True
+        raw = output.read_bytes() if output.is_file() else b""
+        kept = trim_pcm(
+            raw,
+            sample_rate=self.config.sample_rate,
+            channels=self.config.channels,
+            trim_start_ms=trim_start_ms,
+            trim_end_ms=trim_end_ms,
+        )
+        width = 2 * max(1, self.config.channels)
+        frames = len(kept) // width
+        if frames <= 0 or self.config.sample_rate <= 0:
+            log.error("recording produced no audio (ffmpeg %s)", proc.returncode)
+            return False
+        self.captured_seconds = frames / self.config.sample_rate
+        trimmed = output.with_name(output.stem + ".trimmed.pcm")
+        ogg = output.with_suffix(".ogg")
+        trimmed.write_bytes(kept)
+        try:
+            command = self.encode_cmd(trimmed, ogg)
+            encoder = await asyncio.create_subprocess_exec(
+                *command,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            code = await encoder.wait()
+        finally:
+            trimmed.unlink(missing_ok=True)
+        if code != 0 or not ogg.is_file() or ogg.stat().st_size < 500:
+            log.error("could not encode the recording (ffmpeg %s)", code)
+            ogg.unlink(missing_ok=True)
+            self.captured_seconds = None
             return False
         return True
 

@@ -500,7 +500,9 @@ class Runtime:
                 self._jobs.put_nowait(self.begin_capture)
             elif effect.kind is EffectKind.STOP_RECORD:
                 self._capture_finish_queued = True
-                self._jobs.put_nowait(_job(self.finish_capture, True, effect.recorded_for))
+                self._jobs.put_nowait(
+                    _job(self.finish_capture, True, effect.recorded_for, effect.capped)
+                )
             elif effect.kind is EffectKind.DISCARD_RECORD:
                 self._capture_finish_queued = True
                 self._jobs.put_nowait(_job(self.finish_capture, False, effect.recorded_for))
@@ -558,7 +560,7 @@ class Runtime:
                 # The lamp stays on its previous pattern through the beep.
                 # It goes steady only after the microphone is actually open.
                 await self.audio.play_and_wait(self._sounds.path("start"))
-                path = self.config.paths.data_dir / "tmp" / "live.ogg"
+                path = self.config.paths.data_dir / "tmp" / "live.pcm"
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.unlink(missing_ok=True)
                 try:
@@ -581,7 +583,7 @@ class Runtime:
         elif opened:
             await self._note_mic(True)
 
-    async def finish_capture(self, send: bool, duration: float) -> None:
+    async def finish_capture(self, send: bool, duration: float, capped: bool = False) -> None:
         assert self._outbox is not None and self._directory is not None and self._sounds is not None
         cue: str | None = None
         was = False
@@ -594,23 +596,41 @@ class Runtime:
                 self._capture_path = None
                 self._capturing = False
                 ok = False
+                # The cap stops the take while the button is still down, so
+                # there is no release click. Leave that ending intact.
+                trim_end = 0 if capped else self.config.recording.trim_end_ms
+                trim_start = self.config.recording.trim_start_ms
                 try:
                     if was and proc is not None and path is not None:
-                        ok = await self.audio.stop_recording(proc, path)
+                        ok = await self.audio.stop_recording(
+                            proc,
+                            path,
+                            trim_start_ms=trim_start,
+                            trim_end_ms=trim_end,
+                            encode=send,
+                        )
                 except Exception:
                     log.exception("could not stop the microphone")
                     ok = False
                 chat_id = self._capture_chat_id
                 self._capture_chat_id = None
-                if send and ok and path is not None and path.is_file():
-                    self._enqueue_outgoing(path, duration, chat_id)
+                ogg = path.with_suffix(".ogg") if path is not None else None
+                sent_duration = duration
+                captured = getattr(self.audio, "captured_seconds", None)
+                if isinstance(captured, (int, float)) and captured > 0:
+                    sent_duration = float(captured)
+                if send and ok and ogg is not None and ogg.is_file():
+                    self._enqueue_outgoing(ogg, sent_duration, chat_id)
+                    ogg.unlink(missing_ok=True)
                     path.unlink(missing_ok=True)
                     self._outbox_wake.set()
                     cue = None
-                    log.info("recording stored for sending (%.1fs)", duration)
+                    log.info("recording stored for sending (%.1fs)", sent_duration)
                 else:
                     if path is not None:
                         path.unlink(missing_ok=True)
+                    if ogg is not None:
+                        ogg.unlink(missing_ok=True)
                     cue = "error" if send else "discard"
                     if send:
                         log.error("recording was not usable and was not sent")
@@ -1224,9 +1244,9 @@ class Runtime:
         self._capturing = False
 
 
-def _job(func, send: bool, duration: float):
+def _job(func, send: bool, duration: float, capped: bool = False):
     async def run():
-        await func(send, duration)
+        await func(send, duration, capped)
 
     return run
 

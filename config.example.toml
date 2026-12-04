@@ -19,6 +19,16 @@ min_record_seconds = 1.0
 max_record_seconds = 180
 debounce_seconds = 0.03
 
+[recording]
+# The microphone is still open as the button comes up, so the release click
+# is the last part of the take. This many milliseconds are dropped before
+# the note is encoded. 0 keeps the whole ending.
+trim_end_ms = 300
+# The microphone opens after the press, so the start is usually clean.
+trim_start_ms = 0
+# When the 3-minute cap stops the recording, the end is not trimmed: the
+# button was not released. A start trim still applies.
+
 [lamp]
 # Optional. The Pi cannot power the 12V lamp. This pin drives a transistor.
 # Leave a lamp unwired and the box still runs. Set enabled = false to force
